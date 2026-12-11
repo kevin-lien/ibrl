@@ -1,0 +1,146 @@
+# =====================================================================================
+#  Reproduce IBRL paper, Fig. 4 "Square (state)": IBRL vs RLPD vs RFT, 3 seeds, JAX port.
+#
+#  .venv-jax/bin/python scripts/launch_sweep.py --config scripts/sweeps/square_state.yaml \
+#                                 --run_root exps/reproduce/square_state --seed 1 2 3
+#
+#  Values = authors' release/cfgs/robomimic_rl/square_state_{ibrl,rlpd,rft}.yaml,
+#  release/cfgs/robomimic_bc/square_state.yaml and the torch code defaults, all written out.
+#  Paper figure x-axis ends at 300k env steps (IBRL ~0.95, RLPD ~0.27, RFT ~0.04, BC ~0.57).
+#  num_train_step is 500k here on request; curves up to 300k are directly comparable.
+# =====================================================================================
+
+sweep:
+  name: square_state
+  seeds: [1, 2, 3]                # overridden by --seed
+  gpus: [1, 0]                    # physical GPUs (overridden by --gpus)
+  max_concurrent_per_gpu: 5       # state runs are tiny on GPU (MLPs, no rendering / EGL)
+  max_concurrent: 10              # all 9 runs + the BC job at once; CPU (20 cores) is the limit
+  min_free_ram_gb_to_start: 8
+  monitor_interval_sec: 30
+  env_file: .env
+  python: .venv-jax/bin/python
+
+# -------------------------------------------------------------------------------------
+# Shared by all RL runs
+# -------------------------------------------------------------------------------------
+common:
+  # --- environment (robosuite 1.4.1 NutAssemblySquare, Panda, OSC_POSE delta control)
+  task_name: NutAssemblySquare
+  robots: [Panda]
+  episode_length: 300
+  end_on_success: 1
+  env_reward_scale: 1.0
+  use_state: 1                    # low-dim state, no camera / renderer
+  state_stack: 3                  # [eef_pos 3, eef_quat 4, gripper_qpos 2, object 14] = 23 -> x3 = 69
+
+  # --- training budget / schedule
+  num_train_step: 500000          # paper figure: 300k
+  update_freq: 2                  # one update round every 2 env steps ...
+  num_critic_update: 5            # ... of 5 critic steps (RED-Q, UTD 2.5) + 1 actor step
+  batch_size: 256
+  num_warm_up_episode: 50         # + 50 demos = 100 episodes before training
+
+  # --- demonstrations
+  preload_datapath: release/data/robomimic/square/processed_data96.hdf5
+  preload_num_data: 50
+  freeze_bc_replay: 1
+
+  # --- replay / TD target
+  replay_buffer_size: 1000        # episodes (FIFO)
+  nstep: 3
+  discount: 0.99
+
+  # --- exploration noise (fixed)
+  stddev_max: 0.1
+  stddev_min: 0.1
+  stddev_step: 500000
+
+  # --- evaluation (paper protocol)
+  log_per_step: 10000
+  num_eval_episode: 50
+  eval_num_proc: 5                # CPU-only workers (no rendering)
+
+# -------------------------------------------------------------------------------------
+# Prerequisite: frozen state BC policy for IBRL (release/cfgs/robomimic_bc/square_state.yaml)
+# -------------------------------------------------------------------------------------
+prereqs:
+  bc_state:
+    script: train_bc_jax.py
+    seed: 1
+    args:
+      path: release/data/robomimic/square/processed_data96.hdf5
+      num_data: 50
+      task_name: NutAssemblySquare
+      episode_length: 300
+      use_state: 1
+      state_stack: 3
+      state_policy:               # MLP 69 -> 1024 -> 1024 -> 1024 -> 7, dropout 0.5, no LN
+        num_layer: 3
+        hidden_dim: 1024
+        dropout: 0.5
+        layer_norm: 0
+      num_epoch: 20
+      epoch_len: 10000            # 200k gradient steps
+      batch_size: 256
+      lr: 1.0e-4
+      grad_clip: 100.0
+      num_eval_episode: 50
+      num_final_eval_episode: 100
+      eval_num_proc: 5
+
+# -------------------------------------------------------------------------------------
+# Methods. state_critic = RED-Q MultiFcQ (5 heads, min over a random 2 for targets/selection,
+# min over all 5 for the actor loss). state_actor = MLP 3x1024.
+# -------------------------------------------------------------------------------------
+methods:
+  ibrl:                           # square_state_ibrl.yaml
+    script: train_rl_jax.py
+    requires: [bc_state]
+    args:
+      bc_policy: "{prereq:bc_state}/best.msgpack"
+      mix_rl_rate: 1.0
+      add_bc_loss: 0
+      q_agent:
+        act_method: ibrl_soft     # sample a_RL vs a_BC with softmax(beta * Q) (act + bootstrap)
+        soft_ibrl_beta: 10.0
+        lr: 1.0e-4
+        critic_target_tau: 0.01
+        stddev_clip: 0.3
+        state_critic: {num_q: 5, num_k: 2, num_layer: 3, hidden_dim: 1024, dropout: 0.0, layer_norm: 1}
+        state_actor: {num_layer: 3, hidden_dim: 1024, dropout: 0.5, layer_norm: 0}
+
+  rlpd:                           # square_state_rlpd.yaml
+    script: train_rl_jax.py
+    requires: []
+    args:
+      mix_rl_rate: 0.5            # 128 online + 128 demo transitions
+      add_bc_loss: 0
+      q_agent:
+        act_method: rl
+        lr: 1.0e-4
+        critic_target_tau: 0.01
+        stddev_clip: 0.3
+        state_critic: {num_q: 5, num_k: 2, num_layer: 3, hidden_dim: 1024, dropout: 0.0, layer_norm: 1}
+        state_actor: {num_layer: 3, hidden_dim: 1024, dropout: 0.0, layer_norm: 0}
+
+  rft:                            # square_state_rft.yaml: BC-pretrain + RL in ONE run
+    script: train_rl_jax.py
+    requires: []
+    args:
+      pretrain_num_epoch: 5       # 5 x 10k BC steps on the actor, eval after each epoch
+      pretrain_epoch_len: 10000
+      pretrain_only: 0            # then RL fine-tuning in the same run
+      mix_rl_rate: 1.0
+      add_bc_loss: 1
+      q_agent:
+        act_method: rl
+        lr: 1.0e-4
+        critic_target_tau: 0.01
+        stddev_clip: 0.3
+        bc_loss_coef: 0.1
+        bc_loss_dynamic: 1        # NOTE (torch behaviour kept): the reference actor is the one at
+                                  # construction, i.e. before pretraining, since ref_agent is
+                                  # copied in Workspace.__init__ and pretraining happens later
+        state_critic: {num_q: 5, num_k: 2, num_layer: 3, hidden_dim: 1024, dropout: 0.0, layer_norm: 1}
+        state_actor: {num_layer: 3, hidden_dim: 1024, dropout: 0.0, layer_norm: 0}

@@ -1,0 +1,123 @@
+# =====================================================================================
+#  Teacher-quality x selection-rule study on Square (state), all with learner-only eval.
+#    WEAK teacher: same BC recipe trained on only 10 demos. The RL replay still gets all 50 demos,
+#    so only the teacher changes.
+#
+#  .venv-jax/bin/python scripts/launch_sweep.py --config scripts/sweeps/square_state_teacher_weak.yaml \
+#                                 --run_root exps/reproduce/square_state_teacher/weak --seed 1 2
+#
+#  Three ways to choose between a_RL and a_BC (actor proposal AND bootstrap proposal AND eval):
+#    ibrl_hard  : greedy argmax_Q   (IBRL paper default for pixels)
+#    ibrl_soft  : softmax(10 * Q)   (IBRL paper default for state; = `ibrl` in square_state.yaml)
+#    ibrl_rand50: coin flip, p(BC) = 0.5, independent of Q
+#  Everything else = `ibrl` in square_state.yaml. eval_learner_only: every eval also runs the RL
+#  actor alone on the same 50 initial states -> eval_learner.csv.
+# =====================================================================================
+
+sweep:
+  name: square_state_teacher_weak
+  seeds: [1, 2]
+  gpus: [1]                       # GPU1 only (GPU0 left free for others)
+  max_concurrent_per_gpu: 6       # 6 x ~2.8 GB = ~17 GB of 24 GB
+  max_concurrent: 6
+  min_free_ram_gb_to_start: 8
+  monitor_interval_sec: 30
+  env_file: .env
+  python: .venv-jax/bin/python
+
+common:
+  task_name: NutAssemblySquare
+  robots: [Panda]
+  episode_length: 300
+  end_on_success: 1
+  env_reward_scale: 1.0
+  use_state: 1
+  state_stack: 3
+  num_train_step: 500000
+  update_freq: 2
+  num_critic_update: 5
+  batch_size: 256
+  num_warm_up_episode: 50
+  preload_datapath: release/data/robomimic/square/processed_data96.hdf5
+  preload_num_data: 50
+  freeze_bc_replay: 1
+  replay_buffer_size: 1000
+  nstep: 3
+  discount: 0.99
+  stddev_max: 0.1
+  stddev_min: 0.1
+  stddev_step: 500000
+  log_per_step: 10000
+  num_eval_episode: 50
+  eval_num_proc: 5
+  # the SAME frozen BC teacher used by the IBRL runs of the main sweep
+  mix_rl_rate: 1.0
+  add_bc_loss: 0
+  eval_learner_only: 1             # also evaluate the RL actor alone (no teacher) at every eval
+
+prereqs:
+  bc_weak10:                      # same recipe as bc_state, but only the first 10 of the 50 demos
+    script: train_bc_jax.py
+    seed: 1
+    args:
+      path: release/data/robomimic/square/processed_data96.hdf5
+      num_data: 10
+      task_name: NutAssemblySquare
+      episode_length: 300
+      use_state: 1
+      state_stack: 3
+      state_policy: {num_layer: 3, hidden_dim: 1024, dropout: 0.5, layer_norm: 0}
+      num_epoch: 20
+      epoch_len: 10000
+      batch_size: 256
+      lr: 1.0e-4
+      grad_clip: 100.0
+      num_eval_episode: 50
+      num_final_eval_episode: 100
+      eval_num_proc: 5
+
+methods:
+  ibrl_hard:                     # greedy Q filter
+    script: train_rl_jax.py
+    requires: [bc_weak10]
+    args:
+      bc_policy: "{prereq:bc_weak10}/best.msgpack"
+      q_agent:
+        act_method: ibrl
+        soft_ibrl_beta: 10.0
+        random_bc_prob: 0.5
+        lr: 1.0e-4
+        critic_target_tau: 0.01
+        stddev_clip: 0.3
+        state_critic: {num_q: 5, num_k: 2, num_layer: 3, hidden_dim: 1024, dropout: 0.0, layer_norm: 1}
+        state_actor: {num_layer: 3, hidden_dim: 1024, dropout: 0.5, layer_norm: 0}
+
+  ibrl_soft:                     # soft Q filter, beta 10
+    script: train_rl_jax.py
+    requires: [bc_weak10]
+    args:
+      bc_policy: "{prereq:bc_weak10}/best.msgpack"
+      q_agent:
+        act_method: ibrl_soft
+        soft_ibrl_beta: 10.0
+        random_bc_prob: 0.5
+        lr: 1.0e-4
+        critic_target_tau: 0.01
+        stddev_clip: 0.3
+        state_critic: {num_q: 5, num_k: 2, num_layer: 3, hidden_dim: 1024, dropout: 0.0, layer_norm: 1}
+        state_actor: {num_layer: 3, hidden_dim: 1024, dropout: 0.5, layer_norm: 0}
+
+  ibrl_rand50:                   # Q-independent coin flip
+    script: train_rl_jax.py
+    requires: [bc_weak10]
+    args:
+      bc_policy: "{prereq:bc_weak10}/best.msgpack"
+      q_agent:
+        act_method: ibrl_random
+        soft_ibrl_beta: 10.0
+        random_bc_prob: 0.5
+        lr: 1.0e-4
+        critic_target_tau: 0.01
+        stddev_clip: 0.3
+        state_critic: {num_q: 5, num_k: 2, num_layer: 3, hidden_dim: 1024, dropout: 0.0, layer_norm: 1}
+        state_actor: {num_layer: 3, hidden_dim: 1024, dropout: 0.5, layer_norm: 0}

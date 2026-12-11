@@ -12,3 +12,13 @@ data/
 .env
 release/model
 *.zip
+.venv/
+.venv-jax/
+release/download/
+
+# ---- JAX port (kept out of git) ----
+# report figures are small and referenced by reports/*.md: keep them despite *.png above
+!reports/figs/*.png
+*.launcher.log
+scripts/__pycache__/
+.claude/

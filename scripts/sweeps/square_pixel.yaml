@@ -1,0 +1,172 @@
+# =====================================================================================
+#  Reproduce IBRL paper, Fig. "Square (pixel)": IBRL vs RLPD vs RFT, 3 seeds, JAX port.
+#
+#  python scripts/launch_sweep.py --config scripts/sweeps/square_pixel.yaml \
+#                                 --run_root exps/reproduce/square_pixel --seed 1 2 3
+#
+#  Every value below is passed explicitly to the training script (nothing hidden in code
+#  defaults). Values = authors' release/cfgs/robomimic_{rl,bc}/square*.yaml + run.sh + code
+#  defaults of the torch implementation. Paper targets @500k env steps (read off the figure):
+#  IBRL ~0.85, RLPD ~0.53, RFT ~0.35, BC ~0.33.
+# =====================================================================================
+
+sweep:
+  name: square_pixel
+  seeds: [1, 2, 3]                # overridden by --seed
+  gpus: [1, 0]                    # physical GPUs (overridden by --gpus). Each run: CUDA + EGL on one GPU
+  max_concurrent_per_gpu: 3       # per-GPU budget: 2.4 GB JAX pool + ~0.8 GB CUDA/EGL + 5 eval
+                                  # workers x 0.4 GB. Updates are GPU-bound: 3 runs/GPU ~saturate it.
+  max_concurrent: 6               # total cap. Host RAM is the limit: each run ~3 GB + replay up to
+                                  # 5-8 GB when its 1000-episode buffer is full (62 GB machine)
+  min_free_ram_gb_to_start: 12    # don't start a new run if host RAM available is below this
+  monitor_interval_sec: 30        # dashboard refresh (SPS + latest eval success)
+  env_file: .env                  # EGL, threading, JAX memory settings (GPU set per run by launcher)
+  python: .venv-jax/bin/python
+
+# -------------------------------------------------------------------------------------
+# Shared by all RL runs (IBRL / RLPD / RFT and the RFT pretraining job)
+# -------------------------------------------------------------------------------------
+common:
+  # --- environment (robosuite 1.4.1 NutAssemblySquare, Panda, OSC_POSE delta control)
+  task_name: NutAssemblySquare
+  robots: [Panda]
+  episode_length: 300             # max env steps per episode
+  end_on_success: 1
+  rl_camera: agentview
+  image_size: 224                 # render resolution
+  rl_image_size: 96               # resized (antialiased bicubic) observation fed to the networks
+  prop_stack: 3                   # proprio (eef pos/quat + gripper = 9-d) stacked x3 -> 27-d
+  env_reward_scale: 1.0           # sparse 0/1 reward
+
+  # --- training budget / schedule
+  num_train_step: 500000          # env interaction steps (x-axis of the paper figure)
+  update_freq: 2                  # one gradient update every 2 env steps
+  num_critic_update: 1            # critic updates per update (actor updated on the last one)
+  batch_size: 256
+  num_warm_up_episode: 50         # extra episodes collected before training (+50 demos = 100)
+
+  # --- demonstrations
+  preload_datapath: release/data/robomimic/square/processed_data96.hdf5
+  preload_num_data: 50            # first 50 of 200 proficient-human demos
+  freeze_bc_replay: 1
+
+  # --- replay / TD target
+  replay_buffer_size: 1000        # episodes (FIFO)
+  nstep: 3
+  discount: 0.99
+
+  # --- exploration noise (fixed: max == min)
+  stddev_max: 0.1
+  stddev_min: 0.1
+  stddev_step: 500000
+
+  # --- evaluation (paper protocol)
+  log_per_step: 10000             # evaluate every 10k env steps
+  num_eval_episode: 50            # episodes per evaluation, deterministic policy
+  eval_num_proc: 5                # parallel eval workers per run (speed only; each ~0.4 GB on GPU1)
+
+# -------------------------------------------------------------------------------------
+# Prerequisite jobs (run once, shared by all seeds - like the single released checkpoints)
+# -------------------------------------------------------------------------------------
+prereqs:
+  bc:                             # frozen BC policy used by IBRL (authors' model0.pt unavailable)
+    script: train_bc_jax.py
+    seed: 1
+    args:
+      path: release/data/robomimic/square/processed_data96.hdf5
+      rl_camera: agentview
+      num_data: 50
+      prop_stack: 3
+      task_name: NutAssemblySquare
+      episode_length: 300
+      image_size: 224
+      rl_image_size: 96
+      feat_dim: 512               # ResNet18(GroupNorm) -> Linear 512 -> +prop -> MLP 1024 -> tanh
+      hidden_dim: 1024
+      num_epoch: 20
+      epoch_len: 10000            # 200k gradient steps
+      batch_size: 256
+      lr: 1.0e-4
+      grad_clip: 5.0
+      num_eval_episode: 50
+      num_final_eval_episode: 100
+      eval_num_proc: 5
+
+  rft_pretrain:                   # run.sh: square_rft.yaml --pretrain_only 1 --pretrain_num_epoch 10
+    script: train_rl_jax.py
+    seed: 1
+    use_common: true
+    args:
+      pretrain_only: 1
+      pretrain_num_epoch: 10
+      pretrain_epoch_len: 10000   # 100k BC steps on encoder + actor
+      add_bc_loss: 1
+      mix_rl_rate: 1.0
+      q_agent:
+        act_method: rl
+        lr: 1.0e-4
+        critic_target_tau: 0.01
+        stddev_clip: 0.3
+        use_prop: 1
+        bc_loss_coef: 0.1
+        bc_loss_dynamic: 1
+        vit: {embed_dim: 128, num_heads: 4, depth: 1, embed_style: embed2}
+        actor: {feature_dim: 128, hidden_dim: 1024, dropout: 0.0}
+        critic: {spatial_emb: 1024, hidden_dim: 1024}
+
+# -------------------------------------------------------------------------------------
+# Methods (one run per method per seed). `args` are merged on top of `common`.
+# -------------------------------------------------------------------------------------
+methods:
+  ibrl:                           # release/cfgs/robomimic_rl/square_ibrl.yaml
+    script: train_rl_jax.py
+    requires: [bc]
+    args:
+      bc_policy: "{prereq:bc}/best.msgpack"
+      mix_rl_rate: 1.0            # demos only seed the RL replay
+      add_bc_loss: 0
+      q_agent:
+        act_method: ibrl          # act / bootstrap with argmax_Q{a_RL, a_BC} (target critic)
+        lr: 1.0e-4
+        critic_target_tau: 0.01
+        stddev_clip: 0.3
+        use_prop: 1
+        vit: {embed_dim: 128, num_heads: 4, depth: 1, embed_style: embed2}
+        actor: {feature_dim: 128, hidden_dim: 1024, dropout: 0.5}
+        critic: {spatial_emb: 1024, hidden_dim: 1024}
+
+  rlpd:                           # release/cfgs/robomimic_rl/square_rlpd.yaml
+    script: train_rl_jax.py
+    requires: []
+    args:
+      mix_rl_rate: 0.5            # symmetric sampling: 128 online + 128 demo transitions
+      add_bc_loss: 0
+      q_agent:
+        act_method: rl
+        lr: 1.0e-4
+        critic_target_tau: 0.01
+        stddev_clip: 0.3
+        use_prop: 1
+        vit: {embed_dim: 128, num_heads: 4, depth: 1, embed_style: embed2}
+        actor: {feature_dim: 128, hidden_dim: 1024, dropout: 0.0}
+        critic: {spatial_emb: 1024, hidden_dim: 1024}
+
+  rft:                            # release/cfgs/robomimic_rl/square_rft.yaml
+    script: train_rl_jax.py
+    requires: [rft_pretrain]
+    args:
+      load_pretrained_agent: "{prereq:rft_pretrain}/best.msgpack"
+      load_policy_only: 1         # load encoder + actor, fresh critic
+      mix_rl_rate: 1.0
+      add_bc_loss: 1              # actor loss += coef * ratio * BC loss on demos
+      q_agent:
+        act_method: rl
+        lr: 1.0e-4
+        critic_target_tau: 0.01
+        stddev_clip: 0.3
+        use_prop: 1
+        bc_loss_coef: 0.1
+        bc_loss_dynamic: 1        # ratio = P(Q(a_ref) > Q(a_cur)) on demo states
+        vit: {embed_dim: 128, num_heads: 4, depth: 1, embed_style: embed2}
+        actor: {feature_dim: 128, hidden_dim: 1024, dropout: 0.0}
+        critic: {spatial_emb: 1024, hidden_dim: 1024}

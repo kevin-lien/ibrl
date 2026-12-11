@@ -1,0 +1,80 @@
+# =====================================================================================
+#  Q-filter ablation on Square (state): is IBRL's (soft) Q filter doing anything useful?
+#
+#  .venv-jax/bin/python scripts/launch_sweep.py --config scripts/sweeps/square_state_qfilter.yaml \
+#                                 --run_root exps/reproduce/square_state_qfilter --seed 1 2 3
+#
+#  Everything is identical to `ibrl` in square_state.yaml (same BC teacher checkpoint, same
+#  seeds, same networks / UTD / demos / eval) except act_method:
+#    ibrl_random: the BC (teacher) action is chosen with probability random_bc_prob, INDEPENDENT
+#    of Q, wherever IBRL uses its Q filter: env interaction, TD bootstrap target, evaluation.
+#  Baseline curves (IBRL / RLPD) come from exps/reproduce/square_state.
+# =====================================================================================
+
+sweep:
+  name: square_state_qfilter
+  seeds: [1, 2, 3]
+  gpus: [1, 0]
+  max_concurrent_per_gpu: 3
+  max_concurrent: 6
+  min_free_ram_gb_to_start: 8
+  monitor_interval_sec: 30
+  env_file: .env
+  python: .venv-jax/bin/python
+
+common:
+  task_name: NutAssemblySquare
+  robots: [Panda]
+  episode_length: 300
+  end_on_success: 1
+  env_reward_scale: 1.0
+  use_state: 1
+  state_stack: 3
+  num_train_step: 500000
+  update_freq: 2
+  num_critic_update: 5
+  batch_size: 256
+  num_warm_up_episode: 50
+  preload_datapath: release/data/robomimic/square/processed_data96.hdf5
+  preload_num_data: 50
+  freeze_bc_replay: 1
+  replay_buffer_size: 1000
+  nstep: 3
+  discount: 0.99
+  stddev_max: 0.1
+  stddev_min: 0.1
+  stddev_step: 500000
+  log_per_step: 10000
+  num_eval_episode: 50
+  eval_num_proc: 5
+  # the SAME frozen BC teacher used by the IBRL runs of the main sweep
+  bc_policy: exps/reproduce/square_state/prereq/bc_state/best.msgpack
+  mix_rl_rate: 1.0
+  add_bc_loss: 0
+
+methods:
+  ibrl_rand50:                    # coin flip: 50% teacher, 50% student
+    script: train_rl_jax.py
+    requires: []
+    args:
+      q_agent:
+        act_method: ibrl_random
+        random_bc_prob: 0.5
+        lr: 1.0e-4
+        critic_target_tau: 0.01
+        stddev_clip: 0.3
+        state_critic: {num_q: 5, num_k: 2, num_layer: 3, hidden_dim: 1024, dropout: 0.0, layer_norm: 1}
+        state_actor: {num_layer: 3, hidden_dim: 1024, dropout: 0.5, layer_norm: 0}
+
+  ibrl_rand_matched:              # teacher probability = what IBRL's soft Q filter actually chose
+    script: train_rl_jax.py
+    requires: []
+    args:
+      q_agent:
+        act_method: ibrl_random
+        random_bc_prob: 0.484      # set at launch from the finished IBRL runs (actor/bc_train mean)
+        lr: 1.0e-4
+        critic_target_tau: 0.01
+        stddev_clip: 0.3
+        state_critic: {num_q: 5, num_k: 2, num_layer: 3, hidden_dim: 1024, dropout: 0.0, layer_norm: 1}
+        state_actor: {num_layer: 3, hidden_dim: 1024, dropout: 0.5, layer_norm: 0}
